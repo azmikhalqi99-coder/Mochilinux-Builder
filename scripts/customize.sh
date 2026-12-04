@@ -10,7 +10,7 @@ OUTPUT_DIR="${BUILD_DIR}/output"
 mkdir -p "${WORK_DIR}" "${OUTPUT_DIR}"
 
 echo "Downloading base Ubuntu ISO..."
-wget -q --show-progress https://releases.ubuntu.com/22.04/ubuntu-22.04.3-desktop-amd64.iso -O "${BUILD_DIR}/stock.iso"
+wget -q --show-progress https://old-releases.ubuntu.com/releases/22.04.3/ubuntu-22.04.3-desktop-amd64.iso -O "${BUILD_DIR}/stock.iso"
 
 echo "Extracting stock ISO..."
 mkdir -p "${WORK_DIR}/iso_root"
