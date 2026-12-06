@@ -1,0 +1,492 @@
+name: Build MochiLinux ISO
+
+on:
+  workflow_dispatch:          # run manually from the Actions tab
+    inputs:
+      version:
+        description: "MochiLinux version"
+        default: "1.0"
+      codename:
+        description: "Release codename"
+        default: "Anko"
+  push:
+    tags:
+      - "v*"                  # a tag like v1.0 also publishes a GitHub Release
+
+permissions:
+  contents: write             # needed to attach the ISO to a Release
+
+env:
+  MOCHI_VERSION: ${{ github.event.inputs.version || '1.0' }}
+  MOCHI_CODENAME: ${{ github.event.inputs.codename || 'Anko' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      image: debian:trixie
+      options: --privileged     # live-build needs chroot and mount
+
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            live-build debootstrap xorriso squashfs-tools debian-archive-keyring \
+            grub-pc-bin grub-efi-amd64-bin mtools dosfstools syslinux syslinux-common \
+            isolinux ca-certificates git zip librsvg2-bin fonts-dejavu-core
+
+      # ------------------------------------------------------------------
+      # Package list
+      # ------------------------------------------------------------------
+      - name: Create package list
+        run: |
+          set -e
+          mkdir -p mochilinux/config/package-lists
+          cat > mochilinux/config/package-lists/mochi.list.chroot <<'PKGEOF'
+          # Desktop
+          xfce4
+          xfce4-goodies
+          lightdm
+          lightdm-gtk-greeter
+          xorg
+          network-manager
+          network-manager-gnome
+          librsvg2-common
+          sudo
+
+          # Installer (Calamares) and what it needs to install to disk
+          calamares
+          calamares-settings-debian
+          grub-efi-amd64
+          grub-efi-amd64-bin
+          grub-pc-bin
+          efibootmgr
+          os-prober
+          rsync
+          cryptsetup
+          lvm2
+          dosfstools
+          e2fsprogs
+          btrfs-progs
+          xfsprogs
+
+          # Apps
+          firefox-esr
+          thunar
+          mousepad
+          file-roller
+          vlc
+          gparted
+          htop
+          fastfetch
+          curl
+          wget
+          git
+          nano
+
+          # Audio, fonts, firmware
+          pipewire
+          pipewire-pulse
+          wireplumber
+          pavucontrol
+          fonts-noto
+          fonts-noto-color-emoji
+          firmware-linux
+          firmware-misc-nonfree
+          firmware-iwlwifi
+          firmware-realtek
+          firmware-atheros
+          PKGEOF
+
+      # ------------------------------------------------------------------
+      # Logo, icons and wallpaper (drawn as SVG, rendered to PNG here)
+      # ------------------------------------------------------------------
+      - name: Generate logo, icons and wallpaper
+        run: |
+          set -e
+          cd mochilinux
+          INC=config/includes.chroot
+          mkdir -p build-assets \
+            $INC/usr/share/backgrounds/mochilinux \
+            $INC/usr/share/pixmaps \
+            $INC/usr/share/icons/hicolor/256x256/apps \
+            $INC/usr/share/icons/hicolor/512x512/apps \
+            $INC/usr/share/icons/hicolor/scalable/apps
+
+          # The mochi mascot (512x512 tile). Everything else is built from this.
+          cat > build-assets/mochi-frag.svg <<'SVGEOF'
+            <defs>
+              <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#3B3560"/>
+                <stop offset="1" stop-color="#1F1D36"/>
+              </linearGradient>
+              <linearGradient id="mochi" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#FFFFFF"/>
+                <stop offset="1" stop-color="#F4E6E2"/>
+              </linearGradient>
+              <linearGradient id="leaf" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#9BD67A"/>
+                <stop offset="1" stop-color="#4FA35B"/>
+              </linearGradient>
+            </defs>
+            <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+            <ellipse cx="256" cy="408" rx="156" ry="20" fill="#000000" opacity="0.28"/>
+            <path d="M92 338 C92 214 168 146 256 146 C344 146 420 214 420 338 C420 388 382 406 256 406 C130 406 92 388 92 338 Z" fill="url(#mochi)"/>
+            <path d="M146 250 C160 200 200 172 244 168" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" opacity="0.7"/>
+            <g transform="rotate(-18 262 140)">
+              <path d="M262 150 C238 118 252 84 296 72 C312 106 296 138 262 150 Z" fill="url(#leaf)"/>
+              <path d="M262 150 C272 122 284 100 296 72" fill="none" stroke="#3E8A4A" stroke-width="4" stroke-linecap="round"/>
+            </g>
+            <ellipse cx="206" cy="300" rx="13" ry="16" fill="#2A2745"/>
+            <ellipse cx="306" cy="300" rx="13" ry="16" fill="#2A2745"/>
+            <circle cx="210" cy="294" r="4.5" fill="#FFFFFF"/>
+            <circle cx="310" cy="294" r="4.5" fill="#FFFFFF"/>
+            <ellipse cx="170" cy="334" rx="24" ry="14" fill="#FF9EB5" opacity="0.75"/>
+            <ellipse cx="342" cy="334" rx="24" ry="14" fill="#FF9EB5" opacity="0.75"/>
+            <path d="M236 326 Q256 348 276 326" fill="none" stroke="#2A2745" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+          SVGEOF
+          FRAG="$(cat build-assets/mochi-frag.svg)"
+
+          # App icon
+          cat > build-assets/icon.svg <<EOF
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+          $FRAG
+          </svg>
+          EOF
+
+          # Welcome-screen logo for the (light) Calamares window: dark wordmark
+          cat > build-assets/welcome.svg <<EOF
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 320" width="1040" height="320">
+            <g transform="translate(16 16) scale(0.5625)">
+          $FRAG
+            </g>
+            <text x="340" y="190" font-family="DejaVu Sans, Verdana, sans-serif" font-weight="700" font-size="104" letter-spacing="-2"><tspan fill="#2A2745">Mochi</tspan><tspan fill="#E8557F">Linux</tspan></text>
+            <text x="344" y="244" font-family="DejaVu Sans, Verdana, sans-serif" font-size="26" letter-spacing="5" fill="#6B6791">SOFT · SWEET · BASED ON DEBIAN</text>
+          </svg>
+          EOF
+
+          # Desktop wallpaper
+          cat > build-assets/wallpaper.svg <<EOF
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+            <defs>
+              <radialGradient id="wbg" cx="50%" cy="45%" r="75%">
+                <stop offset="0" stop-color="#3B3560"/>
+                <stop offset="1" stop-color="#14132B"/>
+              </radialGradient>
+            </defs>
+            <rect width="1920" height="1080" fill="url(#wbg)"/>
+            <g transform="translate(780 230) scale(0.7)">
+          $FRAG
+            </g>
+            <text x="960" y="740" text-anchor="middle" font-family="DejaVu Sans, Verdana, sans-serif" font-weight="700" font-size="96" letter-spacing="-2"><tspan fill="#FFFFFF">Mochi</tspan><tspan fill="#FF9EB5">Linux</tspan></text>
+            <text x="960" y="800" text-anchor="middle" font-family="DejaVu Sans, Verdana, sans-serif" font-size="28" letter-spacing="6" fill="#B8B4D6">SOFT · SWEET · BASED ON DEBIAN</text>
+          </svg>
+          EOF
+
+          rsvg-convert -w 256 -h 256 build-assets/icon.svg -o $INC/usr/share/icons/hicolor/256x256/apps/mochilinux.png
+          rsvg-convert -w 512 -h 512 build-assets/icon.svg -o $INC/usr/share/icons/hicolor/512x512/apps/mochilinux.png
+          cp build-assets/icon.svg $INC/usr/share/icons/hicolor/scalable/apps/mochilinux.svg
+          cp $INC/usr/share/icons/hicolor/256x256/apps/mochilinux.png $INC/usr/share/pixmaps/mochilinux.png
+          rsvg-convert -w 1920 -h 1080 build-assets/wallpaper.svg -o $INC/usr/share/backgrounds/mochilinux/wallpaper.png
+          rsvg-convert -w 1040 build-assets/welcome.svg -o build-assets/welcome.png
+          ls -l $INC/usr/share/backgrounds/mochilinux/ build-assets/
+
+      # ------------------------------------------------------------------
+      # Calamares installer branding (sidebar, welcome page, slideshow)
+      # ------------------------------------------------------------------
+      - name: Create Calamares branding
+        run: |
+          set -e
+          cd mochilinux
+          BR=config/includes.chroot/etc/calamares/branding/mochilinux
+          mkdir -p $BR
+          cp config/includes.chroot/usr/share/pixmaps/mochilinux.png $BR/logo.png
+          cp build-assets/welcome.png $BR/welcome.png
+
+          # Make the small About / Debug links readable on the dark sidebar
+          cat > $BR/stylesheet.qss <<'EOF'
+          QPushButton#aboutButton, QPushButton#debugButton { color: #B8B4D6; }
+          EOF
+
+          cat > $BR/branding.desc <<'DESCEOF'
+          ---
+          componentName: mochilinux
+
+          welcomeStyleCalamares: true
+          welcomeExpandingLogo: true
+
+          windowExpanding: normal
+          windowSize: 900px,560px
+          windowPlacement: center
+
+          sidebar: left
+          navigation: widget
+
+          strings:
+              productName:         MochiLinux
+              shortProductName:    MochiLinux
+              version:             "@VERSION@"
+              shortVersion:        "@VERSION@"
+              versionedName:       "MochiLinux @VERSION@ (@CODENAME@)"
+              shortVersionedName:  "MochiLinux @VERSION@"
+              bootloaderEntryName: MochiLinux
+              productUrl:          https://github.com/
+              supportUrl:          https://github.com/
+              knownIssuesUrl:      https://github.com/
+              releaseNotesUrl:     https://github.com/
+
+          images:
+              productLogo:    "logo.png"
+              productIcon:    "logo.png"
+              productWelcome: "welcome.png"
+
+          slideshow: "show.qml"
+          slideshowAPI: 2
+
+          style:
+              SidebarBackground:        "#1F1D36"
+              SidebarText:              "#FFFFFF"
+              SidebarTextCurrent:       "#1F1D36"
+              SidebarBackgroundCurrent: "#FF9EB5"
+          DESCEOF
+          sed -i "s/@VERSION@/$MOCHI_VERSION/g; s/@CODENAME@/$MOCHI_CODENAME/g" $BR/branding.desc
+
+          # Slideshow shown while the system is being installed
+          slide() {
+            cat <<EOF
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#1F1D36" }
+                  Image {
+                      source: "logo.png"
+                      width: Math.min(150, parent.height * 0.5)
+                      height: width
+                      fillMode: Image.PreserveAspectFit
+                      x: 36
+                      anchors.verticalCenter: parent.verticalCenter
+                  }
+                  Column {
+                      x: 36 + Math.min(150, parent.height * 0.5) + 32
+                      width: parent.width - x - 32
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: 12
+                      Text {
+                          width: parent.width
+                          text: "$1"
+                          color: "#FF9EB5"
+                          font.pixelSize: 26
+                          font.bold: true
+                          wrapMode: Text.WordWrap
+                      }
+                      Text {
+                          width: parent.width
+                          text: "$2"
+                          color: "#FFFFFF"
+                          font.pixelSize: 15
+                          wrapMode: Text.WordWrap
+                      }
+                  }
+              }
+          EOF
+          }
+          {
+            cat <<'EOF'
+          import QtQuick 2.0;
+          import calamares.slideshow 1.0;
+
+          Presentation {
+              id: presentation
+
+              Timer {
+                  interval: 6000
+                  running: presentation.activatedInCalamares
+                  repeat: true
+                  onTriggered: presentation.goToNextSlide()
+              }
+
+          EOF
+            slide "Welcome to MochiLinux" "A soft, friendly desktop built on the rock-solid foundation of Debian. Sit back while we set everything up."
+            slide "Everything you need" "Browse the web, watch videos, edit text and manage files right out of the box with a fast and clean XFCE desktop."
+            slide "Built on Debian" "MochiLinux uses Debian packages, so thousands of apps are one command away with apt."
+            slide "Almost there" "Your new system is being copied to disk. This only takes a few more minutes."
+            echo "}"
+          } > $BR/show.qml
+          cat $BR/show.qml | head -30
+
+      # ------------------------------------------------------------------
+      # Desktop integration + system branding hook
+      # ------------------------------------------------------------------
+      - name: Create desktop integration and branding hook
+        run: |
+          set -e
+          cd mochilinux
+          INC=config/includes.chroot
+
+          # "Install MochiLinux" icon on the live desktop
+          mkdir -p $INC/etc/skel/Desktop
+          cat > $INC/etc/skel/Desktop/install-mochilinux.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Install MochiLinux
+          Comment=Install MochiLinux on your computer
+          Exec=sudo -E calamares
+          Icon=mochilinux
+          Terminal=false
+          Categories=System;
+          EOF
+          chmod +x $INC/etc/skel/Desktop/install-mochilinux.desktop
+
+          # Default XFCE wallpaper (several common monitor names)
+          X=$INC/etc/xdg/xfce4/xfconf/xfce-perchannel-xml
+          mkdir -p $X
+          {
+            echo '<?xml version="1.0" encoding="UTF-8"?>'
+            echo '<channel name="xfce4-desktop" version="1.0">'
+            echo '  <property name="backdrop" type="empty">'
+            echo '    <property name="screen0" type="empty">'
+            for m in monitor0 monitor1 monitorVirtual-1 monitorVirtual1 monitorVGA-1 monitorHDMI-1 monitorHDMI-A-1 monitoreDP-1 monitoreDP1 monitorDP-1 monitorLVDS-1; do
+              echo "      <property name=\"$m\" type=\"empty\">"
+              echo '        <property name="workspace0" type="empty">'
+              echo '          <property name="color-style" type="int" value="0"/>'
+              echo '          <property name="image-style" type="int" value="5"/>'
+              echo '          <property name="last-image" type="string" value="/usr/share/backgrounds/mochilinux/wallpaper.png"/>'
+              echo '        </property>'
+              echo '      </property>'
+            done
+            echo '    </property>'
+            echo '  </property>'
+            echo '</channel>'
+          } > $X/xfce4-desktop.xml
+
+          # Login screen background
+          mkdir -p $INC/etc/lightdm/lightdm-gtk-greeter.conf.d
+          cat > $INC/etc/lightdm/lightdm-gtk-greeter.conf.d/50-mochilinux.conf <<'EOF'
+          [greeter]
+          background=/usr/share/backgrounds/mochilinux/wallpaper.png
+          EOF
+
+          # Hook that runs inside the image: os-release, issue, Calamares branding switch
+          mkdir -p config/hooks/normal
+          cat > config/hooks/normal/0100-mochilinux-branding.hook.chroot <<'HOOKEOF'
+          #!/bin/sh
+          set -e
+
+          cat > /etc/os-release <<'OSEOF'
+          PRETTY_NAME="MochiLinux @VERSION@ (@CODENAME@)"
+          NAME="MochiLinux"
+          VERSION_ID="@VERSION@"
+          VERSION="@VERSION@ (@CODENAME@)"
+          VERSION_CODENAME=trixie
+          DEBIAN_CODENAME=trixie
+          MOCHILINUX_CODENAME="@CODENAME@"
+          ID=mochilinux
+          ID_LIKE=debian
+          ANSI_COLOR="38;5;218"
+          LOGO=mochilinux
+          HOME_URL="https://github.com/"
+          SUPPORT_URL="https://github.com/"
+          BUG_REPORT_URL="https://github.com/"
+          OSEOF
+
+          printf 'MochiLinux @VERSION@ \\n \\l\n\n' > /etc/issue
+          printf 'MochiLinux @VERSION@\n' > /etc/issue.net
+          printf '\n  Welcome to MochiLinux - soft, sweet and based on Debian.\n\n' > /etc/motd
+          echo "mochilinux" > /etc/hostname
+
+          # Live user may use sudo without a password (the installer needs it)
+          echo "mochi ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/mochi-live
+          chmod 440 /etc/sudoers.d/mochi-live
+
+          # Switch Calamares from the Debian branding to MochiLinux
+          if [ -f /etc/calamares/settings.conf ]; then
+            sed -i 's/^branding:.*/branding: mochilinux/' /etc/calamares/settings.conf
+            grep -n '^branding' /etc/calamares/settings.conf
+
+            # The installer must have all the normal pages: language, timezone
+            # (locale), keyboard, disk (partition), user account and summary.
+            for m in welcome locale keyboard partition users summary; do
+              if ! grep -Eq "^[[:space:]]*-[[:space:]]*${m}([[:space:]#@]|$)" /etc/calamares/settings.conf; then
+                echo "ERROR: Calamares page '$m' is missing from /etc/calamares/settings.conf" >&2
+                exit 1
+              fi
+            done
+            echo "Calamares pages OK: welcome locale keyboard partition users summary"
+          else
+            echo "WARNING: /etc/calamares/settings.conf not found" >&2
+          fi
+
+          # Rename Debian's installer launcher so the menu says MochiLinux
+          for f in /usr/share/applications/install-debian.desktop /usr/share/applications/calamares*.desktop; do
+            [ -f "$f" ] && sed -i 's/^Name=.*/Name=Install MochiLinux/; s/^Icon=.*/Icon=mochilinux/' "$f" || true
+          done
+
+          # Point desktop-base's default wallpaper at ours, if present
+          if [ -e /usr/share/images/desktop-base/default ]; then
+            ln -sf /usr/share/backgrounds/mochilinux/wallpaper.png /usr/share/images/desktop-base/default || true
+          fi
+
+          systemctl enable NetworkManager || true
+          systemctl enable lightdm || true
+          HOOKEOF
+          sed -i "s/@VERSION@/$MOCHI_VERSION/g; s/@CODENAME@/$MOCHI_CODENAME/g" config/hooks/normal/0100-mochilinux-branding.hook.chroot
+          chmod +x config/hooks/normal/0100-mochilinux-branding.hook.chroot
+
+      # ------------------------------------------------------------------
+      # Build
+      # ------------------------------------------------------------------
+      - name: Configure live-build
+        working-directory: mochilinux
+        run: |
+          lb config \
+            --mode debian \
+            --distribution trixie \
+            --architectures amd64 \
+            --archive-areas "main contrib non-free non-free-firmware" \
+            --binary-images iso-hybrid \
+            --bootloaders "syslinux,grub-efi" \
+            --debian-installer none \
+            --iso-application "MochiLinux" \
+            --iso-publisher "MochiLinux Project" \
+            --iso-volume "MochiLinux" \
+            --image-name "mochilinux" \
+            --bootappend-live "boot=live components quiet splash username=mochi hostname=mochilinux" \
+            --security true \
+            --updates true
+
+      - name: Build ISO
+        working-directory: mochilinux
+        run: lb build 2>&1 | tee build.log
+
+      - name: Show result
+        working-directory: mochilinux
+        run: |
+          ls -lh ./*.iso
+          sha256sum ./*.iso | tee mochilinux.sha256
+
+      - name: Upload ISO as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochilinux-iso
+          path: |
+            mochilinux/*.iso
+            mochilinux/mochilinux.sha256
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: mochilinux/build.log
+          if-no-files-found: ignore
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MochiLinux ${{ github.ref_name }}
+          files: |
+            mochilinux/*.iso
+            mochilinux/mochilinux.sha256
